@@ -11,7 +11,11 @@ Bundler is **vite**, not esbuild. Deploys to the vault folder `shiki-highlighter
 Diverged too far (narrow host interfaces, `SettingsStore`, ec-core split) for a clean
 `git merge upstream/master` — port fixes by hand.
 
-Last reviewed: `5268557` (2026-10-27, upstream 0.8.0).
+Last reviewed: `8421e89` (2026-11-30, upstream 0.8.1).
+
+The fork keeps upstream's manifest id, so Obsidian offers any higher upstream version as an
+update, and accepting it overwrites the fork (0.8.1 did, 2026-12-01). The fork's version is
+therefore `100.<upstream minor>.<upstream patch>`: never lower the major back to upstream's.
 
 - `317babc` "maybe a fix for #89" (IME composition dispatch) — ported manually into
   `Cm6_ViewPlugin.ts`.
@@ -28,8 +32,12 @@ Last reviewed: `5268557` (2026-10-27, upstream 0.8.0).
   `window.requestAnimationFrame` lint nits.
 - `38b2e6f`, `56c3d9c`, `1ffba9b`, `0560856`, `83231e7`, `6b0dc41` repo automation,
   CI and release tooling — skipped, the fork has its own toolchain.
-- `5268557` version bump to 0.8.0 — commit skipped; fork bumped its own version to 0.8.0
-  (same manifest id as upstream, so a lower version gets offered upstream's build as an update).
+- `5268557` version bump to 0.8.0 — skipped.
+- `56b9733` "fix #91 and other bugs" — ported: code blocks registered for Live Preview as well
+  as Reading view, languages another plugin owns skipped whole (`CodeBlockProcessors.ts`), and
+  the Prism hook removed on unload (`PrismPlugin.ts`). Skipped: dependency bumps and
+  `.ts`-extension imports, the fork has its own toolchain.
+- `8421e89` version bump to 0.8.1 — skipped; fork moved to 100.8.1.
 
 ## Package structure
 

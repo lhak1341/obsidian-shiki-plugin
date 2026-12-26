@@ -1,31 +1,55 @@
-/** The post-processor registry calls `CodeBlockProcessors` needs; `main.ts` backs it with `MarkdownPreviewRenderer`. */
-export interface ProcessorRegistrar<P> {
-	create(language: string): P;
-	register(processor: P): void;
-	unregister(processor: P): void;
-}
+import type { MarkdownPostProcessor, MarkdownPostProcessorContext } from 'obsidian';
+
+export type CodeBlockHandler = (source: string, el: HTMLElement, ctx: MarkdownPostProcessorContext) => Promise<void> | void;
 
 /**
- * Keeps one registered code block post-processor per highlighted language. `sync` runs after
- * every highlighter load, because excluded and custom languages change the set without a
- * plugin restart, and `registerMarkdownCodeBlockProcessor` offers no way to unregister.
+ * The static side of Obsidian's `MarkdownPreviewRenderer`. The `*CodeBlockPostProcessor` register
+ * calls are missing from its typings: they fill the per-language table Live Preview reads, while
+ * `registerPostProcessor` reaches Reading view only.
  */
-export class CodeBlockProcessors<P> {
-	private readonly registrar: ProcessorRegistrar<P>;
-	private readonly byLanguage = new Map<string, P>();
+export interface CodeBlockRenderer {
+	createCodeBlockPostProcessor(language: string, handler: CodeBlockHandler): MarkdownPostProcessor;
+	registerPostProcessor(processor: MarkdownPostProcessor, sortOrder?: number): void;
+	unregisterPostProcessor(processor: MarkdownPostProcessor): void;
+	/** Throws when any plugin already handles the language. */
+	registerCodeBlockPostProcessor(language: string, handler: CodeBlockHandler): void;
+	/** Removes whichever handler the language has, so call it only for languages registered here. */
+	unregisterCodeBlockPostProcessor(language: string): void;
+}
 
-	constructor(registrar: ProcessorRegistrar<P>) {
-		this.registrar = registrar;
+export interface CodeBlockProcessorsHost {
+	renderer: CodeBlockRenderer;
+	createHandler(language: string): CodeBlockHandler;
+	/** Runs once per sync that changed the set; open editors need telling to rebuild their blocks. */
+	onChange(): void;
+}
+
+const SORT_ORDER = 1000;
+
+/**
+ * Keeps one code block handler per highlighted language, registered for both Reading view and Live
+ * Preview. `sync` runs after every highlighter load, because excluded and custom languages change
+ * the set without a plugin restart, and `registerMarkdownCodeBlockProcessor`, which makes the same
+ * two registrations, offers no way to undo them before the plugin unloads.
+ */
+export class CodeBlockProcessors {
+	private readonly host: CodeBlockProcessorsHost;
+	private readonly byLanguage = new Map<string, MarkdownPostProcessor>();
+
+	constructor(host: CodeBlockProcessorsHost) {
+		this.host = host;
 	}
 
 	/** Registers processors for new languages and removes those for dropped ones. Returns whether the set changed. */
 	sync(languages: readonly string[]): boolean {
+		const { renderer } = this.host;
 		const wanted = new Set(languages);
 		let changed = false;
 
 		for (const [language, processor] of this.byLanguage) {
 			if (!wanted.has(language)) {
-				this.registrar.unregister(processor);
+				renderer.unregisterCodeBlockPostProcessor(language);
+				renderer.unregisterPostProcessor(processor);
 				this.byLanguage.delete(language);
 				changed = true;
 			}
@@ -34,16 +58,15 @@ export class CodeBlockProcessors<P> {
 		for (const language of wanted) {
 			if (this.byLanguage.has(language)) continue;
 			try {
-				const processor = this.registrar.create(language);
-				this.registrar.register(processor);
-				this.byLanguage.set(language, processor);
+				this.byLanguage.set(language, this.register(language));
 				changed = true;
 			} catch (e) {
-				// some languages break Obsidian's code block processor; skip them rather than abort the sync
+				// some languages break Obsidian's code block processor, others belong to another plugin; skip them rather than abort the sync
 				console.warn(`Failed to register code block processor for ${language}.`, e);
 			}
 		}
 
+		if (changed) this.host.onChange();
 		return changed;
 	}
 
@@ -52,9 +75,17 @@ export class CodeBlockProcessors<P> {
 	}
 
 	clear(): void {
-		for (const processor of this.byLanguage.values()) {
-			this.registrar.unregister(processor);
-		}
-		this.byLanguage.clear();
+		this.sync([]);
+	}
+
+	private register(language: string): MarkdownPostProcessor {
+		const { renderer } = this.host;
+		const handler = this.host.createHandler(language);
+		const processor = renderer.createCodeBlockPostProcessor(language, handler);
+		// first, because it throws for a language another plugin owns: the other way round, the
+		// Reading view processor would stay registered with nothing tracking it
+		renderer.registerCodeBlockPostProcessor(language, handler);
+		renderer.registerPostProcessor(processor, SORT_ORDER);
+		return processor;
 	}
 }

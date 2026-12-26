@@ -1,84 +1,128 @@
-import { describe, expect, test } from 'bun:test';
-import { CodeBlockProcessors, type ProcessorRegistrar } from 'packages/obsidian/src/CodeBlockProcessors';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
+import type { MarkdownPostProcessor } from 'obsidian';
+import { CodeBlockProcessors, type CodeBlockHandler, type CodeBlockRenderer } from 'packages/obsidian/src/CodeBlockProcessors';
 
-interface FakeProcessor {
-	language: string;
+/** Mirrors Obsidian's two registries, including the throw on a language that already has a handler. */
+class FakeRenderer implements CodeBlockRenderer {
+	readonly reading = new Map<MarkdownPostProcessor, { language: string; handler: CodeBlockHandler; sortOrder?: number }>();
+	readonly livePreview = new Map<string, CodeBlockHandler>();
+	private readonly created = new Map<MarkdownPostProcessor, { language: string; handler: CodeBlockHandler }>();
+
+	createCodeBlockPostProcessor(language: string, handler: CodeBlockHandler): MarkdownPostProcessor {
+		const processor: MarkdownPostProcessor = () => {};
+		this.created.set(processor, { language, handler });
+		return processor;
+	}
+	registerPostProcessor(processor: MarkdownPostProcessor, sortOrder?: number): void {
+		this.reading.set(processor, { ...this.created.get(processor)!, sortOrder });
+	}
+	unregisterPostProcessor(processor: MarkdownPostProcessor): void {
+		this.reading.delete(processor);
+	}
+	registerCodeBlockPostProcessor(language: string, handler: CodeBlockHandler): void {
+		if (this.livePreview.has(language)) throw new Error(`${language} is already registered`);
+		this.livePreview.set(language, handler);
+	}
+	unregisterCodeBlockPostProcessor(language: string): void {
+		this.livePreview.delete(language);
+	}
+
+	get readingLanguages(): string[] {
+		return [...this.reading.values()].map(p => p.language).sort();
+	}
+	get livePreviewLanguages(): string[] {
+		return [...this.livePreview.keys()].sort();
+	}
 }
 
-function makeRegistrar(failOn: string[] = []): ProcessorRegistrar<FakeProcessor> & { registered: Set<FakeProcessor>; created: string[] } {
-	const registered = new Set<FakeProcessor>();
-	const created: string[] = [];
-	return {
-		registered,
-		created,
-		create(language) {
-			if (failOn.includes(language)) throw new Error(`cannot register ${language}`);
-			created.push(language);
-			return { language };
-		},
-		register(processor) {
-			registered.add(processor);
-		},
-		unregister(processor) {
-			registered.delete(processor);
-		},
-	};
+function setup() {
+	const renderer = new FakeRenderer();
+	const createHandler = mock((_language: string): CodeBlockHandler => () => {});
+	const onChange = mock(() => {});
+	return { renderer, createHandler, onChange, processors: new CodeBlockProcessors({ renderer, createHandler, onChange }) };
 }
-
-const languagesOf = (registered: Set<FakeProcessor>): string[] => [...registered].map(p => p.language).sort();
 
 describe('CodeBlockProcessors', () => {
-	test('first sync registers every language and reports a change', () => {
-		const registrar = makeRegistrar();
-		const processors = new CodeBlockProcessors(registrar);
+	test('first sync registers every language for Reading view and Live Preview', () => {
+		const { renderer, processors } = setup();
 
 		expect(processors.sync(['js', 'ts'])).toBe(true);
-		expect(languagesOf(registrar.registered)).toEqual(['js', 'ts']);
+		expect(renderer.readingLanguages).toEqual(['js', 'ts']);
+		expect(renderer.livePreviewLanguages).toEqual(['js', 'ts']);
 	});
 
-	test('a newly excluded language is unregistered', () => {
-		const registrar = makeRegistrar();
-		const processors = new CodeBlockProcessors(registrar);
+	test('both views share one handler, and the Reading view processor runs late', () => {
+		const { renderer, processors } = setup();
+		processors.sync(['js']);
+
+		const [reading] = renderer.reading.values();
+		expect(renderer.livePreview.get('js')).toBe(reading.handler);
+		expect(reading.sortOrder).toBe(1000);
+	});
+
+	test('a newly excluded language is unregistered from both views', () => {
+		const { renderer, processors } = setup();
 		processors.sync(['js', 'ts']);
 
 		expect(processors.sync(['ts'])).toBe(true);
-		expect(languagesOf(registrar.registered)).toEqual(['ts']);
+		expect(renderer.readingLanguages).toEqual(['ts']);
+		expect(renderer.livePreviewLanguages).toEqual(['ts']);
 		expect(processors.has('js')).toBe(false);
 	});
 
 	test('a newly added custom language is registered without recreating the others', () => {
-		const registrar = makeRegistrar();
-		const processors = new CodeBlockProcessors(registrar);
+		const { renderer, createHandler, processors } = setup();
 		processors.sync(['js']);
 
 		expect(processors.sync(['js', 'mylang'])).toBe(true);
-		expect(languagesOf(registrar.registered)).toEqual(['js', 'mylang']);
-		expect(registrar.created).toEqual(['js', 'mylang']);
+		expect(renderer.livePreviewLanguages).toEqual(['js', 'mylang']);
+		expect(createHandler.mock.calls).toEqual([['js'], ['mylang']]);
 	});
 
-	test('an unchanged set reports no change', () => {
-		const processors = new CodeBlockProcessors(makeRegistrar());
+	test('each sync that changes the set notifies once, an unchanged one not at all', () => {
+		const { onChange, processors } = setup();
 		processors.sync(['js', 'ts']);
+		expect(onChange).toHaveBeenCalledTimes(1);
 
 		expect(processors.sync(['ts', 'js'])).toBe(false);
-	});
-
-	test('a language whose registration throws is skipped and retried on the next sync', () => {
-		const registrar = makeRegistrar(['bad']);
-		const processors = new CodeBlockProcessors(registrar);
-
-		expect(processors.sync(['js', 'bad'])).toBe(true);
-		expect(languagesOf(registrar.registered)).toEqual(['js']);
-		expect(processors.has('bad')).toBe(false);
-	});
-
-	test('clear unregisters everything', () => {
-		const registrar = makeRegistrar();
-		const processors = new CodeBlockProcessors(registrar);
-		processors.sync(['js', 'ts']);
+		expect(onChange).toHaveBeenCalledTimes(1);
 
 		processors.clear();
-		expect(registrar.registered.size).toBe(0);
-		expect(processors.sync(['js'])).toBe(true);
+		expect(onChange).toHaveBeenCalledTimes(2);
+	});
+
+	test('a language another plugin owns is skipped whole, left alone on clear, and retried', () => {
+		const warn = spyOn(console, 'warn').mockImplementation(() => {});
+		try {
+			const { renderer, processors } = setup();
+			const theirs: CodeBlockHandler = () => {};
+			renderer.registerCodeBlockPostProcessor('sql', theirs);
+
+			expect(processors.sync(['js', 'sql'])).toBe(true);
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(processors.has('sql')).toBe(false);
+			expect(renderer.readingLanguages).toEqual(['js']);
+
+			processors.clear();
+			expect(renderer.livePreview.get('sql')).toBe(theirs);
+
+			renderer.unregisterCodeBlockPostProcessor('sql');
+			expect(processors.sync(['sql'])).toBe(true);
+			expect(renderer.readingLanguages).toEqual(['sql']);
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test('clear leaves a released language that another plugin has since claimed', () => {
+		const { renderer, processors } = setup();
+		processors.sync(['js', 'sql']);
+		processors.sync(['js']);
+		const theirs: CodeBlockHandler = () => {};
+		renderer.registerCodeBlockPostProcessor('sql', theirs);
+
+		processors.clear();
+		expect(renderer.reading.size).toBe(0);
+		expect([...renderer.livePreview]).toEqual([['sql', theirs]]);
 	});
 });

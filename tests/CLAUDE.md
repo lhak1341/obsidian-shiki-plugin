@@ -15,3 +15,5 @@
   (`Object.keys(bundledThemes)[0]`; a hardcoded name breaks on a shiki upgrade),
   `structuredClone` a registration per test (shiki normalises it in place), and sort
   `RangeSet.join` positions (layers, not positional).
+- Never pass DOM nodes to `toEqual`: a failure dumps the whole happy-dom graph (4 MB once) and
+  buries the test name. Compare identity, e.g. `expect(els.map(e => e === other)).toEqual([true])`.

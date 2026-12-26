@@ -1,15 +1,16 @@
-import { debounce, loadPrism, MarkdownPreviewRenderer, MarkdownView, Notice, Plugin, TFile, type MarkdownPostProcessor } from 'obsidian';
+import { debounce, loadPrism, MarkdownPreviewRenderer, MarkdownView, Notice, Plugin, TFile } from 'obsidian';
 import { SHIKI_INLINE_REGEX } from 'packages/obsidian/src/constants';
 import { CodeBlock } from 'packages/obsidian/src/CodeBlock';
 import { createCm6Plugin } from 'packages/obsidian/src/codemirror/Cm6_ViewPlugin';
 import { DEFAULT_SETTINGS, type Settings } from 'packages/obsidian/src/settings/Settings';
 import { ShikiSettingsTab } from 'packages/obsidian/src/settings/SettingsTab';
-import { filterHighlightAllPlugin, type PrismWithFilterHighlightAll } from 'packages/obsidian/src/PrismPlugin';
+import { installPrismFilter } from 'packages/obsidian/src/PrismPlugin';
 import { CodeHighlighter } from 'packages/obsidian/src/Highlighter';
 import { InlineCodeBlock } from 'packages/obsidian/src/InlineCodeBlock';
 import { SettingsStore } from 'packages/obsidian/src/settings/SettingsStore';
 import { RenderTargets } from 'packages/obsidian/src/RenderTargets';
-import { CodeBlockProcessors } from 'packages/obsidian/src/CodeBlockProcessors';
+import { CodeBlockProcessors, type CodeBlockHandler, type CodeBlockRenderer } from 'packages/obsidian/src/CodeBlockProcessors';
+import type * as Prism from 'prismjs';
 
 import 'packages/obsidian/src/styles.css';
 import 'virtual:ec-styles.css';
@@ -20,7 +21,7 @@ export default class ShikiPlugin extends Plugin {
 	highlighter!: CodeHighlighter;
 	renderTargets!: RenderTargets;
 	private settingTab!: ShikiSettingsTab;
-	private codeBlockProcessors!: CodeBlockProcessors<MarkdownPostProcessor>;
+	private codeBlockProcessors!: CodeBlockProcessors;
 
 	// settings edits and css-change both land here; a burst of them becomes one reload
 	private readonly scheduleReload = debounce(
@@ -52,9 +53,10 @@ export default class ShikiPlugin extends Plugin {
 
 		this.registerInlineCodeProcessor();
 		this.codeBlockProcessors = new CodeBlockProcessors({
-			create: (language): MarkdownPostProcessor => this.createCodeBlockProcessor(language),
-			register: (processor): void => MarkdownPreviewRenderer.registerPostProcessor(processor, 1000),
-			unregister: (processor): void => MarkdownPreviewRenderer.unregisterPostProcessor(processor),
+			renderer: MarkdownPreviewRenderer as typeof MarkdownPreviewRenderer & CodeBlockRenderer,
+			createHandler: (language): CodeBlockHandler => this.createCodeBlockHandler(language),
+			// the event Obsidian's own registerMarkdownCodeBlockProcessor fires
+			onChange: (): void => this.app.workspace.trigger('post-processor-change'),
 		});
 		this.codeBlockProcessors.sync(this.highlighter.obsidianSafeLanguageNames());
 		this.register(() => this.codeBlockProcessors.clear());
@@ -84,13 +86,13 @@ export default class ShikiPlugin extends Plugin {
 	}
 
 	async registerPrismPlugin(): Promise<void> {
-		const prism = (await loadPrism()) as PrismWithFilterHighlightAll;
-		const filterHighlightAll = filterHighlightAllPlugin(prism);
-		filterHighlightAll?.reject.addSelector('div.expressive-code pre code');
+		const filter = installPrismFilter(loadPrism() as Promise<typeof Prism>);
+		this.register(filter.remove);
+		await filter.ready;
 	}
 
-	private createCodeBlockProcessor(language: string): MarkdownPostProcessor {
-		return MarkdownPreviewRenderer.createCodeBlockPostProcessor(language, async (source, el, ctx) => {
+	private createCodeBlockHandler(language: string): CodeBlockHandler {
+		return (source, el, ctx): void => {
 			// we need to avoid making the hidden frontmatter code block visible
 			if (el.parentElement?.classList.contains('mod-frontmatter')) {
 				return;
@@ -99,7 +101,7 @@ export default class ShikiPlugin extends Plugin {
 			const codeBlock = new CodeBlock(this.highlighter, this.renderTargets, el, source, language, ctx);
 
 			ctx.addChild(codeBlock);
-		});
+		};
 	}
 
 	/** Runs after each highlighter reload, before render targets refresh; never after unload. */
